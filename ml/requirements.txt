@@ -1,0 +1,12 @@
+# PyTorch is not pinned: Colab ships a build that matches its GPU driver.
+transformers==5.27.0
+peft==0.22.0
+bitsandbytes==0.50.2
+accelerate==1.16.0
+huggingface_hub
+pillow
+pyarrow
+requests
+scipy
+numpy
+pytest
