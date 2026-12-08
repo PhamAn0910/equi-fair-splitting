@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Gán nhãn hóa đơn</title>
+<style>
+  :root { color-scheme: light; font: 14px/1.45 system-ui, sans-serif; color: #1c1c1c; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-columns: 190px minmax(0, 1fr) 470px; background: #e9e9e6; }
+  nav, form { background: #fff; overflow: auto; padding: 12px; }
+  nav button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 6px; border-radius: 4px; overflow-wrap: anywhere; }
+  nav button[aria-current=true] { background: #dfe9fb; }
+  nav small { display: block; color: #666; }
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .bar { display: flex; gap: 6px; align-items: center; padding: 8px; background: #f7f7f5; border-bottom: 1px solid #ccc; }
+  #view { flex: 1; overflow: auto; }
+  #stage { position: relative; cursor: crosshair; touch-action: none; user-select: none; }
+  #photo { display: block; width: 100%; pointer-events: none; }
+  .box { position: absolute; background: #000; outline: 2px solid #e5484d; cursor: pointer; }
+  button, input { font: inherit; }
+  button { cursor: pointer; padding: 5px 10px; border: 1px solid #bbb; border-radius: 4px; background: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: #1f5fd1; border-color: #1f5fd1; color: #fff; }
+  input:not([type=checkbox]) { width: 100%; padding: 5px 6px; border: 1px solid #bbb; border-radius: 4px; }
+  input.bad { border-color: #e5484d; background: #fff0f0; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 500; color: #555; }
+  td { padding: 2px 4px 2px 0; }
+  td:nth-child(2) { width: 62px; } td:nth-child(3) { width: 100px; } td:nth-child(4) { width: 78px; color: #555; text-align: right; } td:nth-child(5) { width: 30px; }
+  td:nth-child(5) button { padding: 3px 7px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
+  .row { display: flex; gap: 14px; margin: 12px 0; flex-wrap: wrap; }
+  #sums { background: #f4f4f1; padding: 8px; border-radius: 4px; white-space: pre-line; font-variant-numeric: tabular-nums; }
+  #message { margin: 10px 0; white-space: pre-line; }
+  #message.error { color: #b4232a; }
+</style>
+<nav><b id="progress"></b><div id="list"></div><button id="reload" type="button">Tải lại danh sách</button></nav>
+<main>
+  <div class="bar">
+    <button id="rotate" type="button">Xoay 90°</button>
+    <button id="undo" type="button">Bỏ ô cuối</button>
+    <button id="smaller" type="button" aria-label="Thu nhỏ">−</button>
+    <button id="larger" type="button" aria-label="Phóng to">+</button>
+    <span>Kéo chuột để che, bấm vào ô đen để bỏ</span>
+  </div>
+  <div id="view"><div id="stage" hidden><img id="photo" alt="Ảnh hóa đơn"></div></div>
+</main>
+<form id="form" autocomplete="off" spellcheck="false">
+  <table>
+    <thead><tr><th>Tên món (đúng như in)<th>SL<th>Thành tiền<th>Đơn giá<th></thead>
+    <tbody id="items"></tbody>
+  </table>
+  <button id="add" type="button">+ Thêm món</button>
+  <div class="grid">
+    <label>Thuế VAT<input id="tax"></label>
+    <label>Phí phục vụ, phụ thu<input id="service_charge"></label>
+    <label>Tiền tip<input id="tip"></label>
+    <label>Tổng giảm giá (số dương)<input id="discount"></label>
+    <label>Tạm tính in trên hóa đơn<input id="subtotal" placeholder="Để trống nếu không in"></label>
+  </div>
+  <div id="sums"></div>
+  <div class="row">
+    <label><input type="checkbox" class="tag" value="blurry"> Mờ</label>
+    <label><input type="checkbox" class="tag" value="handwritten"> Viết tay</label>
+    <label><input type="checkbox" class="tag" value="discount" disabled> Có giảm giá (tự động)</label>
+  </div>
+  <label><input type="checkbox" id="confirmed"> Hóa đơn của tôi hoặc tôi được phép dùng, và tôi đã che hết thông tin cá nhân</label>
+  <div id="message" role="status"></div>
+  <button class="primary" id="save">Lưu và sang ảnh tiếp</button>
+  <button type="button" id="remove">Xóa khỏi bộ test</button>
+</form>
+<script>
+const $ = id => document.getElementById(id)
+const FEES = ['tax', 'tip', 'service_charge', 'discount']
+let entries = [], goal = 50, rawDir = '', current = null, boxes = [], rotation = 0, zoom = 1, dirty = false
+
+// Amounts are whole đồng: "65.000", "65,000", "65000" and "65k" are all 65000.
+// Returns null when empty and NaN when unreadable, so "65.00" is rejected instead of guessed.
+function money(text) {
+  let s = text.trim().toLowerCase().replace(/\s|₫|đ|vnd/g, '')
+  if (!s) return null
+  if (/^\d+([.,]\d+)?k$/.test(s)) return Math.round(parseFloat(s.replace(',', '.')) * 1000)
+  if (/^\d{1,3}([.,]\d{3})+[.,]00$/.test(s)) s = s.slice(0, -3)
+  return /^(\d+|\d{1,3}([.,]\d{3})+)$/.test(s) ? Number(s.replace(/[.,]/g, '')) : NaN
+}
+// In quantities the separator is a decimal point: "0,356" kg.
+const amount = text => /^\d+([.,]\d+)?$/.test(text.trim()) ? Number(text.trim().replace(',', '.')) : NaN
+const vnd = n => Number.isFinite(n) ? n.toLocaleString('vi-VN', { maximumFractionDigits: 2 }) : '–'
+
+function say(text, isError) {
+  $('message').textContent = text
+  $('message').className = isError ? 'error' : ''
+}
+
+async function api(path, body) {
+  const options = body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  const response = await fetch(path, options)
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error)
+  return data
+}
+
+function drawList() {
+  const done = entries.filter(e => e.record).length
+  $('progress').textContent = `Đã xong ${done}/${goal}`
+  $('list').replaceChildren(...entries.map(entry => {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.textContent = entry.name
+    const note = document.createElement('small')
+    note.textContent = entry.record ? `✓ ${entry.record.id}` : 'chưa làm'
+    button.append(note)
+    button.setAttribute('aria-current', entry === current)
+    button.onclick = () => { if (mayLeave()) { open(entry); say('') } }
+    return button
+  }))
+}
+
+const mayLeave = () => !dirty || confirm('Bỏ các thay đổi chưa lưu?')
+
+function addRow(item) {
+  const row = $('items').insertRow()
+  const values = item ? [item.name, String(item.quantity).replace('.', ','), vnd(Math.round(item.price * item.quantity))] : ['', '1', '']
+  values.forEach((value, i) => {
+    const input = document.createElement('input')
+    input.value = value
+    input.setAttribute('aria-label', ['Tên món', 'Số lượng', 'Thành tiền'][i])
+    row.insertCell().append(input)
+  })
+  row.insertCell()
+  const remove = document.createElement('button')
+  remove.type = 'button'
+  remove.textContent = '×'
+  remove.tabIndex = -1
+  remove.setAttribute('aria-label', 'Xóa món')
+  remove.onclick = () => { row.remove(); changed() }
+  row.insertCell().append(remove)
+  return row
+}
+
+function readForm() {
+  const bad = (input, isBad) => { input.classList.toggle('bad', isBad); return isBad }
+  let valid = true
+  const items = []
+  for (const row of $('items').rows) {
+    const [name, quantity, line] = row.querySelectorAll('input')
+    const q = amount(quantity.value), total = money(line.value)
+    const blank = !name.value.trim() && total === null
+    row.cells[3].textContent = blank || total === null ? '' : vnd(total / q)
+    const problems = [bad(name, !blank && !name.value.trim()), bad(quantity, !blank && !(q > 0)), bad(line, !blank && !(total >= 0 && total !== null))]
+    if (blank) continue
+    if (problems.includes(true)) valid = false
+    items.push({ name: name.value, quantity: q, line_total: total })
+  }
+  const fees = {}
+  for (const key of FEES) {
+    const value = money($(key).value)
+    if (bad($(key), Number.isNaN(value))) valid = false
+    fees[key] = value ?? 0
+  }
+  const subtotal = money($('subtotal').value)
+  if (bad($('subtotal'), Number.isNaN(subtotal) || subtotal === 0)) valid = false
+  return { items, fees, subtotal, valid }
+}
+
+function update() {
+  const { items, fees, subtotal } = readForm()
+  const sum = items.reduce((total, item) => total + (item.line_total || 0), 0)
+  const net = sum + fees.service_charge + fees.tip - fees.discount
+  const lines = [`Tổng các món: ${vnd(sum)}`]
+  if (subtotal && subtotal !== sum) lines.push(`⚠ Lệch tạm tính: ${vnd(subtotal - sum)}`)
+  lines.push(fees.tax ? `Phải trả: ${vnd(net)} nếu giá đã gồm VAT, ${vnd(net + fees.tax)} nếu chưa` : `Phải trả: ${vnd(net)}`)
+  lines.push('So với số tiền in trên hóa đơn để bắt lỗi gõ nhầm.')
+  $('sums').textContent = lines.join('\n')
+  document.querySelector('.tag[value=discount]').checked = fees.discount > 0
+}
+
+function changed() {
+  dirty = true
+  update()
+}
+
+function drawBoxes() {
+  $('stage').querySelectorAll('.box').forEach(element => element.remove())
+  boxes.forEach((box, i) => {
+    const element = document.createElement('div')
+    element.className = 'box'
+    place(element, box)
+    element.onpointerdown = event => { event.stopPropagation(); boxes.splice(i, 1); boxesChanged() }
+    $('stage').append(element)
+  })
+}
+
+// New or removed boxes need a fresh look before saving.
+function boxesChanged() {
+  $('confirmed').checked = false
+  dirty = true
+  drawBoxes()
+}
+
+function place(element, [x, y, w, h]) {
+  Object.assign(element.style, { left: x * 100 + '%', top: y * 100 + '%', width: w * 100 + '%', height: h * 100 + '%' })
+}
+
+function showPhoto() {
+  $('photo').src = `/api/photo?key=${current.key}&rotation=${rotation}`
+}
+
+function open(entry) {
+  current = entry
+  dirty = false
+  $('stage').hidden = !entry
+  $('items').replaceChildren()
+  $('form').reset()
+  $('save').disabled = !entry
+  $('remove').hidden = !entry?.record
+  drawList()
+  if (!entry) return update()
+  boxes = entry.boxes.map(box => [...box])
+  rotation = entry.rotation
+  const target = entry.record?.target
+  if (target) {
+    target.items.forEach(addRow)
+    FEES.forEach(key => { $(key).value = target.fees[key] ? vnd(target.fees[key]) : '' })
+    $('subtotal').value = vnd(target.subtotal)
+    document.querySelectorAll('.tag').forEach(tag => { tag.checked = entry.record.tags.includes(tag.value) })
+  } else addRow()
+  showPhoto()
+  drawBoxes()
+  update()
+}
+
+async function refresh(key) {
+  const state = await api('/api/state')
+  ;({ entries, goal } = state)
+  rawDir = state.raw
+  open(entries.find(e => e.key === key) ?? entries.find(e => !e.record) ?? entries[0] ?? null)
+  if (!entries.length) say(`Chưa có ảnh. Hãy đặt ảnh vào:\n${rawDir}`)
+}
+
+$('photo').onerror = () => say('Không mở được ảnh này. Hãy thử xuất lại thành JPG.', true)
+$('reload').onclick = () => { if (mayLeave()) refresh(current?.key).catch(e => say(e.message, true)) }
+$('undo').onclick = () => { if (boxes.pop()) boxesChanged() }
+$('rotate').onclick = () => {
+  if (!current) return
+  rotation = (rotation + 90) % 360
+  boxes = boxes.map(([x, y, w, h]) => [1 - y - h, x, h, w])
+  showPhoto()
+  boxesChanged()
+}
+const setZoom = factor => { zoom = Math.min(6, Math.max(0.3, zoom * factor)); $('stage').style.width = zoom * 100 + '%' }
+$('larger').onclick = () => setZoom(1.3)
+$('smaller').onclick = () => setZoom(1 / 1.3)
+$('add').onclick = () => { addRow().querySelector('input').focus(); changed() }
+$('form').oninput = event => { if (event.target.id !== 'confirmed') changed() }
+$('items').onkeydown = event => {
+  if (event.key !== 'Enter' || event.isComposing) return
+  event.preventDefault()
+  const row = event.target.closest('tr')
+  ;(row.nextElementSibling ?? addRow()).querySelector('input').focus()
+}
+
+$('stage').onpointerdown = event => {
+  if (event.button) return
+  const area = $('stage').getBoundingClientRect()
+  const at = e => [(e.clientX - area.left) / area.width, (e.clientY - area.top) / area.height].map(v => Math.min(1, Math.max(0, v)))
+  const [x0, y0] = at(event)
+  const preview = document.createElement('div')
+  preview.className = 'box'
+  $('stage').append(preview)
+  $('stage').setPointerCapture(event.pointerId)
+  let box = null
+  $('stage').onpointermove = e => {
+    const [x, y] = at(e)
+    box = [Math.min(x, x0), Math.min(y, y0), Math.abs(x - x0), Math.abs(y - y0)]
+    place(preview, box)
+  }
+  $('stage').onpointerup = $('stage').onpointercancel = () => {
+    $('stage').onpointermove = $('stage').onpointerup = $('stage').onpointercancel = null
+    preview.remove()
+    if (box && box[2] * area.width > 4 && box[3] * area.height > 4) { boxes.push(box); boxesChanged() }
+  }
+}
+
+$('form').onsubmit = async event => {
+  event.preventDefault()
+  const { valid, ...form } = readForm()
+  if (!valid) return say('Sửa các ô màu đỏ trước khi lưu.', true)
+  const tags = [...document.querySelectorAll('.tag:checked')].map(tag => tag.value)
+  $('save').disabled = true
+  try {
+    const saved = await api('/api/save', { ...form, key: current.key, boxes, rotation, tags, confirmed: $('confirmed').checked })
+    await refresh()
+    say([`Đã lưu ${saved.id}.`, ...saved.warnings.map(w => `⚠ ${saved.id}: ${w}`)].join('\n'))
+  } catch (error) {
+    say(error.message, true)
+  }
+  $('save').disabled = !current
+}
+
+$('remove').onclick = async () => {
+  if (!confirm(`Xóa ${current.record.id} khỏi bộ test? Ảnh gốc trong raw/ (nếu còn) được giữ lại.`)) return
+  try {
+    const { id } = await api('/api/delete', { id: current.record.id })
+    await refresh(current.key)
+    say(`Đã xóa ${id}.`)
+  } catch (error) {
+    say(error.message, true)
+  }
+}
+
+onbeforeunload = event => { if (dirty) event.preventDefault() }
+refresh().catch(error => say(error.message, true))
+</script>
+</html>
