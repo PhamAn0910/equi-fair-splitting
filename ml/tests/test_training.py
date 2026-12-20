@@ -62,6 +62,13 @@ def test_answer_is_the_end_of_the_sequence(processor, rows):
     assert 32 <= image_tokens <= 72  # rounding each side to 32 pixels may pass the cap slightly
 
 
+def test_incomplete_checkpoint_is_skipped(tmp_path):
+    first, second = trainer.checkpoint_files(tmp_path)
+    torch.save({"step": 25}, first)
+    second.write_bytes(first.read_bytes()[:100])
+    assert trainer.load_checkpoint(tmp_path)["step"] == 25
+
+
 def test_train_resume_and_generate(processor, rows, tmp_path, monkeypatch):
     model = get_peft_model(tiny_model(), trainer.lora_config(CONFIG))
     trainable = [n for n, p in model.named_parameters() if p.requires_grad]
@@ -72,22 +79,27 @@ def test_train_resume_and_generate(processor, rows, tmp_path, monkeypatch):
 
     real_save = trainer.save_checkpoint
 
-    def save_then_stop(folder, model, state):
-        real_save(folder, model, state)
-        raise Stop
+    def save_then_stop(out, model, state, slot):
+        real_save(out, model, state, slot)
+        if state["step"] == 10:
+            raise Stop
 
     monkeypatch.setattr(trainer, "save_checkpoint", save_then_stop)
     with pytest.raises(Stop):
         trainer.train(model, processor, rows, CONFIG, tmp_path, checkpoint_every=5)
     monkeypatch.setattr(trainer, "save_checkpoint", real_save)
 
-    state = torch.load(tmp_path / "checkpoint" / "state.pt")
-    resumed = PeftModel.from_pretrained(tiny_model(), tmp_path / "checkpoint", is_trainable=True)
+    state = trainer.load_checkpoint(tmp_path)
+    assert state["step"] == 10
+    resumed = get_peft_model(tiny_model(), trainer.lora_config(CONFIG))
+    trainer.set_peft_model_state_dict(resumed, state["adapter"])
+    trained, loaded = trainer.get_peft_model_state_dict(model), trainer.get_peft_model_state_dict(resumed)
+    assert all(torch.equal(trained[name], loaded[name]) for name in trained)
     trainer.train(resumed, processor, rows, CONFIG, tmp_path, state)
     log = [json.loads(line) for line in open(tmp_path / "log.jsonl")]
     assert [entry["step"] for entry in log] == list(range(1, 13))
     assert log[-1]["loss"] < log[0]["loss"]
-    assert not (tmp_path / "checkpoint").exists()
+    assert trainer.load_checkpoint(tmp_path) is None
 
     final = PeftModel.from_pretrained(tiny_model(), tmp_path / "adapter").eval()
     inputs, _ = build_inputs(processor, rows[0]["image"], 64)

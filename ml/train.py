@@ -3,12 +3,13 @@ import argparse
 import json
 import math
 import random
-import shutil
 import time
 from pathlib import Path
 
 import torch
-from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+from peft import (
+    LoraConfig, get_peft_model, get_peft_model_state_dict, prepare_model_for_kbit_training, set_peft_model_state_dict,
+)
 
 from equi_receipts.contract import target_text
 from equi_receipts.data import load_dataset
@@ -31,18 +32,29 @@ def answer_loss(model, inputs, answer_length):
     return torch.nn.functional.cross_entropy(logits, inputs["input_ids"][0, -answer_length:])
 
 
-def save_checkpoint(folder, model, state):
-    """Write to a temporary folder first, so a disconnect cannot leave half a checkpoint."""
-    new = folder.with_name("checkpoint-new")
-    shutil.rmtree(new, ignore_errors=True)
-    model.save_pretrained(new)
-    torch.save(state, new / "state.pt")
-    shutil.rmtree(folder, ignore_errors=True)
-    new.rename(folder)
+def checkpoint_files(out):
+    return [out / "checkpoint-0.pt", out / "checkpoint-1.pt"]
+
+
+def load_checkpoint(out):
+    """The newest readable checkpoint, or None. A disconnect can leave one of the two files incomplete."""
+    found = []
+    for path in checkpoint_files(out):
+        if path.exists() and path.stat().st_size:
+            try:
+                found.append(torch.load(path, map_location="cpu"))
+            except Exception as error:
+                print(f"skipping {path}: {error}")
+    return max(found, key=lambda state: state["step"], default=None)
+
+
+def save_checkpoint(out, model, state, slot):
+    """Overwrite one of two files in turn. Deleting would fill the Google Drive trash, which counts as used space."""
+    torch.save({**state, "adapter": get_peft_model_state_dict(model)}, checkpoint_files(out)[slot])
 
 
 def train(model, processor, rows, config, out, resume=None, checkpoint_every=25):
-    """model is a PEFT model; resume is the state saved with its checkpoint."""
+    """model is a PEFT model, already holding the adapter weights of resume if that is given."""
     device = next(model.parameters()).device
     cuda = device.type == "cuda"
     params = [p for p in model.parameters() if p.requires_grad]
@@ -102,12 +114,14 @@ def train(model, processor, rows, config, out, resume=None, checkpoint_every=25)
         with open(out / "log.jsonl", "a") as f:
             f.write(json.dumps(log) + "\n")
         if step % checkpoint_every == 0 and step < total:
-            save_checkpoint(out / "checkpoint", model, {
+            save_checkpoint(out, model, {
                 "step": step, "optimizer": optimizer.state_dict(),
                 "schedule": schedule.state_dict(), "scaler": scaler.state_dict(),
-            })
+            }, slot=step // checkpoint_every % 2)
     model.save_pretrained(out / "adapter")
-    shutil.rmtree(out / "checkpoint", ignore_errors=True)
+    for path in checkpoint_files(out):
+        if path.exists():
+            path.write_bytes(b"")
 
 
 def main():
@@ -128,12 +142,11 @@ def main():
     torch.manual_seed(config["seed"])
     base = load_base()
     base = prepare_model_for_kbit_training(base, gradient_checkpointing_kwargs={"use_reentrant": False})
-    checkpoint, resume = out / "checkpoint", None
-    if (checkpoint / "state.pt").exists():
-        model = PeftModel.from_pretrained(base, checkpoint, is_trainable=True)
-        resume = torch.load(checkpoint / "state.pt", map_location="cpu")
-    else:
-        model = get_peft_model(base, lora_config(config))
+    model = get_peft_model(base, lora_config(config))
+    resume = load_checkpoint(out)
+    if resume:
+        set_peft_model_state_dict(model, resume["adapter"])
+        print(f"resuming after step {resume['step']}")
     model.print_trainable_parameters()
     train(model, load_processor(), load_dataset(args.data), config, out, resume)
 
